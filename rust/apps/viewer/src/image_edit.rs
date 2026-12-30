@@ -229,7 +229,7 @@ pub fn save_image_copy(image: &RgbaImage, path: &Path) -> Result<(), String> {
         .map(str::to_ascii_lowercase)
         .unwrap_or_else(|| "png".into());
     let format = match ext.as_str() {
-        "jpg" | "jpeg" => image::ImageFormat::Jpeg,
+        "jpg" | "jpeg" => return save_image_with_options(image, path, 90),
         "webp" => image::ImageFormat::WebP,
         "bmp" => image::ImageFormat::Bmp,
         "tif" | "tiff" => image::ImageFormat::Tiff,
@@ -262,7 +262,7 @@ pub fn save_image_with_options(image: &RgbaImage, path: &Path, quality: u8) -> R
         "webp" => {
             let file = std::fs::File::create(path)
                 .map_err(|error| format!("The image could not be saved: {error}"))?;
-            let mut encoder = image::codecs::webp::WebPEncoder::new_lossless(std::io::BufWriter::new(file));
+            let encoder = image::codecs::webp::WebPEncoder::new_lossless(std::io::BufWriter::new(file));
             encoder
                 .encode(
                     image.as_raw(),
@@ -305,5 +305,25 @@ mod tests {
             },
         );
         assert!(edited.get_pixel(0, 0)[0] > 100);
+    }
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+
+    #[test]
+    fn export_rotated_copy_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = RgbaImage::from_pixel(12, 20, Rgba([50, 110, 150, 255]));
+        let rotated = transform_view(&source, 1, false, false);
+        for extension in ["jpg", "png", "webp", "bmp", "tiff"] {
+            let target = dir.path().join(format!("copy.{extension}"));
+            crate::atomic::publish(None, &target, |p| save_image_copy(&rotated, p)).unwrap();
+            assert_eq!(image::image_dimensions(&target).unwrap(), (20, 12));
+        }
+        let pdf = dir.path().join("copy.pdf");
+        crate::atomic::publish(None, &pdf, |p| crate::pdf_export::save_image_as_pdf(&rotated,p)).unwrap();
+        assert_eq!(lopdf::Document::load(pdf).unwrap().get_pages().len(), 1);
     }
 }

@@ -11,12 +11,9 @@ use std::{
     os::unix::net::UnixStream,
     path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant},
 };
-
-static SOCKET_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
 pub struct PageSize {
@@ -61,11 +58,11 @@ pub struct TextResult {
 }
 
 pub struct EngineClient {
+    local: Option<crate::local_pdf::LocalPdf>,
     child: Option<Child>,
     writer: Option<UnixStream>,
     reader: Option<BufReader<UnixStream>>,
-    socket_path: PathBuf,
-    cache_dir: PathBuf,
+    workspace: Option<tempfile::TempDir>,
     binary: PathBuf,
     pub open_path: String,
     pub kind: String,
@@ -86,11 +83,11 @@ impl EngineClient {
 
     pub fn new() -> Self {
         Self {
+            local: None,
             child: None,
             writer: None,
             reader: None,
-            socket_path: PathBuf::new(),
-            cache_dir: PathBuf::new(),
+            workspace: None,
             binary: Self::binary_path(),
             open_path: String::new(),
             kind: String::new(),
@@ -117,28 +114,17 @@ impl EngineClient {
         let runtime = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
-        let dir = runtime.join("finn");
-        let _ = fs::create_dir_all(&dir);
-        let counter = SOCKET_COUNTER.fetch_add(1, Ordering::Relaxed);
-        self.socket_path = dir.join(format!(
-            "rust-viewer-{}-{}.sock",
-            std::process::id(),
-            counter
-        ));
-        let _ = fs::remove_file(&self.socket_path);
-        self.cache_dir = dir.join(format!(
-            "rust-viewer-cache-{}-{}",
-            std::process::id(),
-            counter
-        ));
-        let _ = fs::create_dir_all(&self.cache_dir);
-
+        let workspace = crate::atomic::private_dir(&runtime).map_err(|e| e.to_string())?;
+        let socket_path = workspace.path().join("engine.sock");
+        let cache_dir = workspace.path().join("cache");
+        fs::create_dir(&cache_dir).map_err(|e| e.to_string())?;
+        self.workspace = Some(workspace);
         let mut command = Command::new(&self.binary);
         command
             .arg("--socket")
-            .arg(&self.socket_path)
+            .arg(&socket_path)
             .arg("--cache-dir")
-            .arg(&self.cache_dir)
+            .arg(&cache_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -149,7 +135,7 @@ impl EngineClient {
 
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
-            match UnixStream::connect(&self.socket_path) {
+            match UnixStream::connect(&socket_path) {
                 Ok(stream) => {
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
@@ -169,7 +155,16 @@ impl EngineClient {
         }
     }
 
+    pub fn is_local(&self) -> bool {
+        self.local.is_some()
+    }
+
     fn call(&mut self, request: Value) -> Value {
+        if let Some(local) = self.local.as_mut() {
+            return local
+                .request(&request)
+                .unwrap_or_else(|e| json!({"ok":false,"error":e.to_string()}));
+        }
         if !self.running() {
             if let Err(error) = self.start() {
                 return json!({"ok": false, "code": "engine_unavailable", "error": error});
@@ -180,7 +175,10 @@ impl EngineClient {
         };
         let mut line = request.to_string();
         line.push('\n');
-        if let Err(error) = writer.write_all(line.as_bytes()).and_then(|_| writer.flush()) {
+        if let Err(error) = writer
+            .write_all(line.as_bytes())
+            .and_then(|_| writer.flush())
+        {
             return json!({"ok": false, "code": "engine_closed", "error": format!("The document engine connection failed: {error}")});
         }
         let Some(reader) = self.reader.as_mut() else {
@@ -188,16 +186,40 @@ impl EngineClient {
         };
         let mut answer = String::new();
         match reader.read_line(&mut answer) {
-            Ok(0) => json!({"ok": false, "code": "engine_closed", "error": "The document engine closed the connection."}),
+            Ok(0) => {
+                json!({"ok": false, "code": "engine_closed", "error": "The document engine closed the connection."})
+            }
             Ok(_) => match serde_json::from_str::<Value>(&answer) {
                 Ok(value) => value,
-                Err(error) => json!({"ok": false, "code": "bad_response", "error": format!("The document engine sent an invalid answer: {error}")}),
+                Err(error) => {
+                    json!({"ok": false, "code": "bad_response", "error": format!("The document engine sent an invalid answer: {error}")})
+                }
             },
-            Err(error) => json!({"ok": false, "code": "timeout", "error": format!("The document engine did not answer: {error}")}),
+            Err(error) => {
+                json!({"ok": false, "code": "timeout", "error": format!("The document engine did not answer: {error}")})
+            }
         }
     }
 
     pub fn open(&mut self, path: &str, kind: &str, password: Option<&str>) -> OpenResult {
+        self.local = None;
+        if kind == "pdf" && !self.binary.is_file() && std::env::var_os("FINN_DOC_ENGINE").is_none()
+        {
+            match crate::local_pdf::LocalPdf::open(path) {
+                Ok(pdf) => self.local = Some(pdf),
+                Err(e) => {
+                    return OpenResult {
+                        ok: false,
+                        kind: kind.into(),
+                        pages: vec![],
+                        doc: Value::Null,
+                        warnings: vec![],
+                        error: e.to_string(),
+                        code: "local_pdf".into(),
+                    }
+                }
+            }
+        }
         let mut request = json!({"cmd": "open", "path": path, "kind": kind});
         if let Some(password) = password {
             if !password.is_empty() {
@@ -333,6 +355,13 @@ impl EngineClient {
         Ok(response["result"].clone())
     }
 
+    pub fn published_copy(&mut self, path: &std::path::Path) {
+        self.open_path = path.to_string_lossy().into_owned();
+        if let Some(local) = self.local.as_mut() {
+            local.published();
+        }
+    }
+
     pub fn undo(&mut self) -> Result<Value, String> {
         let response = self.call(json!({"cmd": "undo"}));
         if !response["ok"].as_bool().unwrap_or(false) {
@@ -357,18 +386,14 @@ impl EngineClient {
     }
 
     pub fn stop(&mut self) {
+        self.local = None;
         self.writer = None;
         self.reader = None;
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
-        if !self.socket_path.as_os_str().is_empty() {
-            let _ = fs::remove_file(&self.socket_path);
-        }
-        if !self.cache_dir.as_os_str().is_empty() {
-            let _ = fs::remove_dir_all(&self.cache_dir);
-        }
+        self.workspace = None;
         self.open_path.clear();
         self.kind.clear();
         self.pages.clear();
@@ -391,7 +416,9 @@ pub fn error_text(response: &Value) -> String {
     match response["code"].as_str().unwrap_or("") {
         "password_required" => "This PDF requires a password.".into(),
         "not_found" => "This file cannot be opened.".into(),
-        "unsupported" | "unsupported_format" => "This file type is not supported by the document engine.".into(),
+        "unsupported" | "unsupported_format" => {
+            "This file type is not supported by the document engine.".into()
+        }
         "read_only" => "This document is read-only.".into(),
         "timeout" => "The document engine did not answer in time.".into(),
         _ => "The document engine refused the request.".into(),
@@ -449,17 +476,16 @@ pub fn redo_label(result: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn engine_roundtrip_when_configured() {
-        let Ok(sample) = std::env::var("FINN_TEST_PDF") else {
-            return;
-        };
-        let binary = EngineClient::binary_path();
-        if !binary.is_file() {
-            return;
-        }
+    #[ignore = "requires an explicitly provisioned CraftLibs daemon and synthetic PDF"]
+    fn craftlibs_roundtrip() {
+        let sample = std::env::var("FINN_TEST_PDF").expect("Set FINN_TEST_PDF");
+        assert!(fs::read(&sample).unwrap().starts_with(b"%PDF-"));
+        let binary =
+            PathBuf::from(std::env::var_os("FINN_DOC_ENGINE").expect("Set FINN_DOC_ENGINE"));
+        assert!(binary.is_absolute() && binary.is_file());
+        let before = fs::read(&sample).unwrap();
         let mut client = EngineClient::new();
         let opened = client.open(&sample, "pdf", None);
         assert!(opened.ok, "open failed: {}", opened.error);
@@ -469,8 +495,11 @@ mod tests {
         assert!(rendered.width > 0);
         let text = client.text(0).expect("text");
         let info = client.info().expect("info");
-        assert!(info["pages"].as_array().map(|p| !p.is_empty()).unwrap_or(false));
-        let before = stream::hash_file(&sample);
+        assert!(info["pages"]
+            .as_array()
+            .map(|p| !p.is_empty())
+            .unwrap_or(false));
+        assert!(!client.is_local());
         client
             .tool(
                 "annot.add",
@@ -488,25 +517,20 @@ mod tests {
             .expect("rotate");
         let undone = client.undo().expect("undo");
         assert!(undone.is_object());
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let target = std::env::temp_dir().join(format!("finn-rust-engine-{nanos}.pdf"));
+        client.redo().expect("redo");
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("edited.pdf");
         client.save(&target.to_string_lossy(), false).expect("save");
-        assert!(target.is_file());
-        assert_eq!(before, stream::hash_file(&sample), "source PDF must not change");
+        assert_eq!(before, fs::read(&sample).unwrap());
         client.close_document();
-        let _ = fs::remove_file(&target);
-        let _ = text;
-    }
-
-    mod stream {
-        pub fn hash_file(path: &str) -> u64 {
-            let bytes = std::fs::read(path).unwrap_or_default();
-            let mut hash = 1469598103934665603u64;
-            for byte in bytes {
-                hash ^= u64::from(byte);
-                hash = hash.wrapping_mul(1099511628211);
-            }
-            hash
-        }
+        assert!(client.open(target.to_str().unwrap(), "pdf", None).ok);
+        assert!(client.render(0, 0.5).expect("reopen render").width > 0);
+        assert_eq!(client.text(0).unwrap().text.trim(), text.text.trim());
+        assert!(!client.tool("annot.list", json!({})).unwrap()["comments"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        client.close_document();
+        fs::remove_file(target).unwrap();
     }
 }

@@ -101,6 +101,7 @@ impl PdfTool {
 
 #[derive(Clone)]
 struct SearchHit {
+    text_end: i32,
     page: usize,
     rect: Option<(f64, f64, f64, f64)>,
 }
@@ -167,7 +168,7 @@ struct ViewerData {
     drag_start: Cell<Option<(usize, f64, f64)>>,
     drag_current: Cell<Option<(usize, f64, f64)>>,
     ink_points: RefCell<Vec<(f64, f64)>>,
-    redact_marks: RefCell<Vec<(usize, (f64, f64, f64, f64))>>,
+    redact_marks: RefCell<Vec<crate::redaction::Mark>>,
     annotations: RefCell<Vec<Value>>,
     form_fields: RefCell<Vec<Value>>,
     page_texts: RefCell<HashMap<usize, TextResult>>,
@@ -175,7 +176,8 @@ struct ViewerData {
     selection_page: Cell<usize>,
     selection_anchor: Cell<Option<(usize, f64, f64)>>,
     selecting: Cell<bool>,
-    search_query: RefCell<String>,
+    search_generation: Cell<u64>,
+    unread_pages: Cell<usize>,
     search_hits: RefCell<Vec<SearchHit>>,
     search_index: Cell<isize>,
     search_open: Cell<bool>,
@@ -286,7 +288,8 @@ impl Default for ViewerData {
             selection_page: Cell::new(0),
             selection_anchor: Cell::new(None),
             selecting: Cell::new(false),
-            search_query: RefCell::new(String::new()),
+            search_generation: Cell::new(0),
+            unread_pages: Cell::new(0),
             search_hits: RefCell::new(Vec::new()),
             search_index: Cell::new(-1),
             search_open: Cell::new(false),
@@ -383,6 +386,7 @@ struct AppState {
     find_btn: Button,
     sidebar_root: Box,
     sidebar_list: Box,
+    sidebar_scroll: ScrolledWindow,
     tools_scroll: ScrolledWindow,
     tools_root: Box,
     tools_box: Box,
@@ -498,6 +502,7 @@ fn show_message(parent: &gtk::Window, title: &str, message: &str, kind: MessageT
     );
     dialog.set_title(title);
     dialog.run();
+    dialog.hide();
     dialog.close();
 }
 
@@ -516,12 +521,14 @@ fn ask_text(parent: &gtk::Window, title: &str, prompt: &str, initial: &str) -> O
     label.set_xalign(0.0);
     let entry = Entry::new();
     entry.set_text(initial);
+    if title == "Password required" { entry.set_visibility(false); }
     entry.set_activates_default(true);
     area.pack_start(&label, false, false, 0);
     area.pack_start(&entry, false, false, 0);
     area.show_all();
     let accepted = dialog.run() == ResponseType::Accept;
     let value = entry.text().to_string();
+    dialog.hide();
     dialog.close();
     if accepted {
         Some(value)
@@ -551,6 +558,7 @@ fn ask_fields(
         label.set_xalign(0.0);
         let entry = Entry::new();
         entry.set_text(initial);
+        if title == "Protected copy" { entry.set_visibility(false); }
         entry.set_activates_default(true);
         area.pack_start(&label, false, false, 0);
         area.pack_start(&entry, false, false, 0);
@@ -559,6 +567,7 @@ fn ask_fields(
     area.show_all();
     let accepted = dialog.run() == ResponseType::Accept;
     let values = entries.iter().map(|entry| entry.text().to_string()).collect();
+    dialog.hide();
     dialog.close();
     if accepted {
         Some(values)
@@ -598,6 +607,7 @@ fn choose_open_files(
     } else {
         Vec::new()
     };
+    dialog.hide();
     dialog.close();
     paths
 }
@@ -633,6 +643,7 @@ fn choose_save_file(
     } else {
         None
     };
+    dialog.hide();
     dialog.close();
     path
 }
@@ -651,10 +662,7 @@ fn file_stem_suggestion(path: &Option<PathBuf>, suffix: &str, extension: &str) -
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
-    match (fs::canonicalize(a), fs::canonicalize(b)) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => false,
-    }
+    crate::atomic::same(a,b)
 }
 
 fn stage_content_height(data: &ViewerData, h: f64) -> f64 {
@@ -1115,10 +1123,11 @@ impl AppState {
         *self.data.form_fields.borrow_mut() = Vec::new();
         self.data.page_texts.borrow_mut().clear();
         self.data.selected_boxes.borrow_mut().clear();
+        self.data.search_generation.set(self.data.search_generation.get().wrapping_add(1));
         self.data.search_hits.borrow_mut().clear();
         *self.data.search_highlight.borrow_mut() = None;
         self.data.search_index.set(-1);
-        *self.data.search_query.borrow_mut() = String::new();
+        self.data.unread_pages.set(0);
         self.data.current_page.set(0);
         self.data.two_page.set(false);
         self.data.doc_zoom.set(1.0);
@@ -1453,8 +1462,14 @@ impl AppState {
         ));
     }
 
+    fn pending_redaction(&self) -> bool {
+        if self.data.redact_marks.borrow().is_empty() { return false; }
+        show_message(&self.window, "Redactions pending", "Apply redaction to a separate flattened copy or clear the marks before continuing.", MessageType::Info);
+        true
+    }
+
     fn settings_action_enabled(&self) -> bool {
-        self.data.kind.get().is_pdf() && !self.data.read_only.get()
+        self.data.kind.get().is_pdf() && !self.data.read_only.get() && !self.pending_redaction()
     }
 
     fn render_engine_pages(&self) {
@@ -1567,6 +1582,22 @@ impl AppState {
         }
         self.data.selected_boxes.borrow_mut().clear();
         *self.data.search_highlight.borrow_mut() = None;
+        if count > 200 {
+            self.refresh_sidebar();
+        } else if self.data.sidebar_visible.get() {
+            for (page, child) in self.sidebar_list.children().into_iter().skip(1).enumerate() {
+                let active = page_indices(&self.data).contains(&page);
+                let context = child.style_context();
+                if active { context.add_class("active"); } else { context.remove_class("active"); }
+            }
+        }
+        let scroll = self.sidebar_scroll.clone();
+        let start = target.saturating_sub(100).min(count.saturating_sub(200));
+        glib::idle_add_local_once(move || {
+            let adj = scroll.vadjustment();
+            let center = adj.upper() * (target-start+1) as f64 / (count.min(200)+1) as f64;
+            adj.set_value((center - adj.page_size()/2.).max(0.));
+        });
         self.render_engine_pages();
     }
 
@@ -1871,7 +1902,7 @@ impl AppState {
             self.data.flip_h.get(),
             self.data.flip_v.get(),
         );
-        match save_image_copy(&transformed, &target) {
+        match crate::atomic::publish(self.data.path.borrow().as_deref(), &target, |p| save_image_copy(&transformed,p)) {
             Ok(()) => {
                 self.data.crop_mode.set(false);
                 self.refresh_tools_panel();
@@ -2394,7 +2425,8 @@ impl AppState {
                 let current = self.data.current_page.get();
                 let show_thumbs = page_count <= 60;
                 let page_sizes = self.data.pages.borrow().clone();
-                for page in 0..page_count.min(200) {
+                let start = current.saturating_sub(100).min(page_count.saturating_sub(200));
+                for page in start..page_count.min(start + 200) {
                     let button = Button::new();
                     button.set_relief(gtk::ReliefStyle::None);
                     button.set_halign(Align::Fill);
@@ -2444,9 +2476,6 @@ impl AppState {
                     let label = Label::new(Some(&format!("Page {}", page + 1)));
                     label.set_halign(Align::Center);
                     label.style_context().add_class("viewer-thumb-label");
-                    if is_active {
-                        label.style_context().add_class("active");
-                    }
                     column.pack_start(&label, false, false, 0);
                     button.add(&column);
                     let st_page = st.clone();
@@ -2589,14 +2618,16 @@ impl AppState {
             let mut engine = self.engine.borrow_mut();
             engine.info().ok()
         };
-        let _ = refresh;
-        self.data.dirty.set(true);
-        self.data
-            .undo_available
-            .set(!self.data.read_only.get());
-        self.data
-            .redo_available
-            .set(!self.data.read_only.get());
+        if let Some(info) = refresh {
+            *self.data.pages.borrow_mut() = self.engine.borrow().pages.clone();
+            self.data.dirty.set(info["document"]["dirty"].as_bool().unwrap_or(true));
+            self.data.undo_available.set(undo_label(&info).is_some() || (!self.engine.borrow().is_local() && self.data.dirty.get()));
+            self.data.redo_available.set(redo_label(&info).is_some());
+        } else {
+            self.data.dirty.set(true);
+            self.data.undo_available.set(true);
+        }
+        self.close_search();
         self.data.page_texts.borrow_mut().clear();
         self.data.selected_boxes.borrow_mut().clear();
         if !self.data.read_only.get() {
@@ -3466,7 +3497,7 @@ impl AppState {
 
         let history = Box::new(Orientation::Horizontal, 6);
         let undo = tool_button("Undo", "Undo the last PDF edit");
-        undo.set_sensitive(self.data.undo_available.get() || self.data.dirty.get());
+        undo.set_sensitive(self.data.undo_available.get());
         let st = self.clone();
         undo.connect_clicked(move |_| st.pdf_undo());
         let redo = tool_button("Redo", "Redo the last undone PDF edit");
@@ -3481,9 +3512,12 @@ impl AppState {
         history.pack_start(&save, false, false, 0);
         self.tools_box.pack_start(&history, false, false, 4);
 
-        let hint = Label::new(Some(
-            "Edits run through finn-doc-engine (PdfCraft/CraftLibs) on a working copy. Save copy writes a new file.",
-        ));
+        let local = self.engine.borrow().is_local();
+        let hint = Label::new(Some(if local {
+            "Local PDF · Rust and Poppler. Save a copy to keep your edits."
+        } else {
+            "CraftLibs · Save a copy to keep your edits."
+        }));
         hint.set_line_wrap(true);
         hint.set_xalign(0.0);
         hint.style_context().add_class("viewer-panel-hint");
@@ -3497,7 +3531,8 @@ impl AppState {
         tool_grid.set_column_homogeneous(true);
         tool_grid.set_column_spacing(4);
         tool_grid.set_row_spacing(4);
-        for (index, tool) in PdfTool::all().iter().enumerate() {
+        for (index, tool) in PdfTool::all().iter()
+            .filter(|t| !local || matches!(t, PdfTool::Select | PdfTool::Highlight | PdfTool::Note | PdfTool::Redact)).enumerate() {
             let button = tool_button(tool.label(), "Choose this PDF tool");
             button.set_hexpand(true);
             if *tool == self.data.pdf_tool.get() {
@@ -3537,7 +3572,7 @@ impl AppState {
             PdfTool::Select => "Drag across text boxes to select text; Ctrl+C copies it.",
             PdfTool::Note => "Click on the page to place a note.",
             PdfTool::Ink => "Drag to draw a freehand stroke.",
-            PdfTool::Redact => "Drag rectangles on the page, then press Apply redaction.",
+            PdfTool::Redact => "Mark sensitive areas. Export makes every page an image. Text, links and forms will no longer be interactive.",
             PdfTool::Signature => "Drag the signature area on the page, then draw your signature.",
             _ => "Drag a rectangle on the page to place the annotation.",
         }));
@@ -3547,13 +3582,23 @@ impl AppState {
         self.tools_box.pack_start(&tip, false, false, 4);
 
         let apply_redact = tool_button(
-            &format!("Apply redaction… ({} marks)", self.data.redact_marks.borrow().len()),
+            &format!("Export redacted copy… ({})", self.data.redact_marks.borrow().len()),
             "Apply marked redaction areas to a new PDF copy",
         );
         apply_redact.set_sensitive(!self.data.redact_marks.borrow().is_empty());
         let st = self.clone();
         apply_redact.connect_clicked(move |_| st.pdf_apply_redactions());
-        self.tools_box.pack_start(&apply_redact, false, false, 2);
+        if self.data.pdf_tool.get() == PdfTool::Redact || !self.data.redact_marks.borrow().is_empty() {
+            self.tools_box.pack_start(&apply_redact, false, false, 2);
+            let clear = tool_button("Clear marks", "Discard all pending redaction areas");
+            let st = self.clone();
+            clear.connect_clicked(move |_| {
+                st.data.redact_marks.borrow_mut().clear();
+                st.refresh_tools_panel();
+                st.canvas.queue_draw();
+            });
+            self.tools_box.pack_start(&clear, false, false, 2);
+        }
 
         self.tools_box
             .pack_start(&gtk::Separator::new(Orientation::Horizontal), false, false, 8);
@@ -3572,6 +3617,7 @@ impl AppState {
         let swap = tool_button("Swap pages…", "Swap two pages in the working copy");
         page_grid.attach(&rotate_left, 0, 0, 1, 1);
         page_grid.attach(&rotate_right, 1, 0, 1, 1);
+        if !local {
         page_grid.attach(&delete_page, 0, 1, 1, 1);
         page_grid.attach(&swap, 1, 1, 1, 1);
         page_grid.attach(&move_up, 0, 2, 1, 1);
@@ -3579,6 +3625,7 @@ impl AppState {
         page_grid.attach(&insert_blank, 0, 3, 1, 1);
         page_grid.attach(&insert_file, 1, 3, 1, 1);
         page_grid.attach(&extract, 0, 4, 2, 1);
+        }
         self.tools_box.pack_start(&page_grid, false, false, 2);
         let st = self.clone();
         rotate_left.connect_clicked(move |_| st.rotate(-1));
@@ -3603,6 +3650,14 @@ impl AppState {
             .pack_start(&gtk::Separator::new(Orientation::Horizontal), false, false, 8);
         self.tools_box
             .pack_start(&section_label("Document"), false, false, 4);
+        if local {
+            let forms = tool_button("Form fields…", "Edit text fields");
+            forms.set_sensitive(!self.data.form_fields.borrow().is_empty());
+            let st = self.clone();
+            forms.connect_clicked(move |_| st.pdf_forms_dialog());
+            self.tools_box.pack_start(&forms, false, false, 2);
+            return;
+        }
         let metadata = tool_button("Metadata…", "Edit title, author, subject and keywords");
         let watermark = tool_button("Watermark…", "Add a text watermark");
         let compress = tool_button("Compress copy…", "Create a reduced copy without changing the working copy");
@@ -3688,7 +3743,8 @@ impl AppState {
         if !self.settings_action_enabled() {
             return false;
         }
-        match self.engine.borrow_mut().tool(name, args) {
+        let outcome = self.engine.borrow_mut().tool(name, args);
+        match outcome {
             Ok(_) => {
                 self.after_engine_mutation();
                 true
@@ -3704,7 +3760,8 @@ impl AppState {
         if !self.settings_action_enabled() {
             return;
         }
-        match self.engine.borrow_mut().undo() {
+        let outcome = self.engine.borrow_mut().undo();
+        match outcome {
             Ok(result) => {
                 self.data.dirty.set(as_bool_dirty(&result) || self.data.dirty.get());
                 self.data.undo_available.set(undo_label(&result).is_some());
@@ -3719,7 +3776,8 @@ impl AppState {
         if !self.settings_action_enabled() {
             return;
         }
-        match self.engine.borrow_mut().redo() {
+        let outcome = self.engine.borrow_mut().redo();
+        match outcome {
             Ok(result) => {
                 self.data.dirty.set(as_bool_dirty(&result) || self.data.dirty.get());
                 self.data.undo_available.set(undo_label(&result).is_some());
@@ -3755,17 +3813,17 @@ impl AppState {
                 return;
             }
         }
-        let target_text = target.to_string_lossy().to_string();
-        let target_is_copy = {
-            let engine = self.engine.borrow();
-            !engine.open_path.is_empty() && Path::new(&engine.open_path) == target
-        };
-        match self.engine.borrow_mut().save(&target_text, target_is_copy) {
+        let outcome = crate::atomic::publish(original.as_deref(), &target, |path| {
+            self.engine.borrow_mut().save(path.to_str().ok_or("Unsupported output path")?, false)
+        });
+        match outcome {
             Ok(_) => {
                 self.data.dirty.set(false);
-                self.data.undo_available.set(false);
-                self.data.redo_available.set(false);
-                let _ = self.engine.borrow_mut().info();
+                self.engine.borrow_mut().published_copy(&target);
+                if let Ok(info) = self.engine.borrow_mut().info() {
+                    self.data.undo_available.set(undo_label(&info).is_some());
+                    self.data.redo_available.set(redo_label(&info).is_some());
+                }
                 self.after_engine_mutation_keep_dirty();
                 show_message(
                     &self.window,
@@ -3885,10 +3943,9 @@ impl AppState {
             }
         }
         let wire: Vec<u32> = pages.iter().map(|page| (*page + 1) as u32).collect();
-        match self.engine.borrow_mut().tool(
-            "page.extract",
-            json!({"pages": wire, "out": target.to_string_lossy()}),
-        ) {
+        match crate::atomic::publish(self.data.path.borrow().as_deref(), &target, |p| {
+            self.engine.borrow_mut().tool("page.extract", json!({"pages":wire,"out":p}))
+        }) {
             Ok(_) => show_message(
                 &self.window,
                 "Pages extracted",
@@ -4009,8 +4066,11 @@ impl AppState {
                 return;
             }
         }
-        let target_text = target.to_string_lossy().to_string();
-        let result = self.engine.borrow_mut().tool("doc.reduce", json!({"path": target_text}));
+        let result = crate::atomic::publish(self.data.path.borrow().as_deref(), &target, |p| {
+            let result = self.engine.borrow_mut().tool("doc.reduce", json!({"path":p}))?;
+            if result["written"] != true { return Err("Compression unavailable".into()); }
+            Ok(result)
+        });
         match result {
             Ok(value) if value["written"].as_bool().unwrap_or(false) && target.is_file() => {
                 show_message(
@@ -4023,10 +4083,9 @@ impl AppState {
             _ => {
                 let count = self.data.pages.borrow().len();
                 let all: Vec<u32> = (1..=count as u32).collect();
-                match self.engine.borrow_mut().tool(
-                    "page.extract",
-                    json!({"pages": all, "out": target_text}),
-                ) {
+                match crate::atomic::publish(self.data.path.borrow().as_deref(), &target, |p| {
+                    self.engine.borrow_mut().tool("page.extract", json!({"pages":all,"out":p}))
+                }) {
                     Ok(_) => show_message(
                         &self.window,
                         "Copy saved",
@@ -4074,21 +4133,16 @@ impl AppState {
                 return;
             }
         }
-        let temp_dir = std::env::temp_dir().join(format!(
-            "finn-rust-protect-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|value| value.as_nanos())
-                .unwrap_or(0)
-        ));
-        if let Err(error) = fs::create_dir_all(&temp_dir) {
-            show_message(&self.window, "Protected copy", &format!("A temporary workspace could not be created: {error}"), MessageType::Error);
-            return;
-        }
+        let workspace = match crate::atomic::private_dir(&std::env::temp_dir()) {
+            Ok(dir) => dir,
+            Err(error) => {
+                show_message(&self.window, "Temporary copy", &error.to_string(), MessageType::Error);
+                return;
+            }
+        };
+        let temp_dir = workspace.path();
         let base = temp_dir.join("protect-base.pdf");
         if let Err(error) = self.export_working_copy_to(&base) {
-            let _ = fs::remove_dir_all(&temp_dir);
             show_message(&self.window, "Protected copy", &error, MessageType::Error);
             return;
         }
@@ -4102,11 +4156,10 @@ impl AppState {
                 "doc.protect",
                 json!({"open_password": values[0], "permissions_password": values[1]}),
             )?;
-            helper.save(&target.to_string_lossy(), false)?;
+            crate::atomic::publish(self.data.path.borrow().as_deref(), &target, |p| helper.save(&p.to_string_lossy(), false))?;
             helper.close_document();
             Ok(())
         })();
-        let _ = fs::remove_dir_all(&temp_dir);
         match result {
             Ok(()) => show_message(
                 &self.window,
@@ -4136,18 +4189,14 @@ impl AppState {
                 return;
             }
         }
-        let temp_dir = std::env::temp_dir().join(format!(
-            "finn-rust-merge-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|value| value.as_nanos())
-                .unwrap_or(0)
-        ));
-        if let Err(error) = fs::create_dir_all(&temp_dir) {
-            show_message(&self.window, "Merge PDFs", &format!("A temporary workspace could not be created: {error}"), MessageType::Error);
-            return;
-        }
+        let workspace = match crate::atomic::private_dir(&std::env::temp_dir()) {
+            Ok(dir) => dir,
+            Err(error) => {
+                show_message(&self.window, "Temporary copy", &error.to_string(), MessageType::Error);
+                return;
+            }
+        };
+        let temp_dir = workspace.path();
         let base = temp_dir.join("merge-base.pdf");
         let mut count = 0usize;
         let result = (|| -> Result<(), String> {
@@ -4168,11 +4217,10 @@ impl AppState {
                 )?;
                 count = value["pages"].as_u64().unwrap_or(count as u64 + 1) as usize;
             }
-            helper.save(&target.to_string_lossy(), false)?;
+            crate::atomic::publish(self.data.path.borrow().as_deref(), &target, |p| helper.save(&p.to_string_lossy(), false))?;
             helper.close_document();
             Ok(())
         })();
-        let _ = fs::remove_dir_all(&temp_dir);
         match result {
             Ok(()) => show_message(
                 &self.window,
@@ -4185,7 +4233,7 @@ impl AppState {
     }
 
     fn pdf_apply_redactions(&self) {
-        if !self.settings_action_enabled() {
+        if !self.data.kind.get().is_pdf() || self.data.read_only.get() {
             return;
         }
         let marks = self.data.redact_marks.borrow().clone();
@@ -4203,27 +4251,18 @@ impl AppState {
                 return;
             }
         }
-        let result = (|| -> Result<(), String> {
-            for (page, (x, y, w, h)) in &marks {
-                self.engine.borrow_mut().tool(
-                    "redact.mark",
-                    json!({"page": page + 1, "rect": [x, y, x + w, y + h]}),
-                )?;
-            }
-            self.engine.borrow_mut().tool("redact.apply", json!({}))?;
-            let _ = self.engine.borrow_mut().info();
-            self.engine.borrow_mut().save(&target.to_string_lossy(), false)?;
-            Ok(())
-        })();
+        let result = crate::atomic::publish(self.data.path.borrow().as_deref(), &target, |p| {
+            crate::redaction::export(&mut self.engine.borrow_mut(), &marks, p)
+        });
         match result {
             Ok(()) => {
                 self.data.redact_marks.borrow_mut().clear();
-                self.data.dirty.set(true);
-                self.after_engine_mutation();
+                self.refresh_tools_panel();
+                self.canvas.queue_draw();
                 show_message(
                     &self.window,
                     "Redacted copy saved",
-                    &format!("Saved the redacted copy to {}", target.display()),
+                    &format!("Saved the flattened copy to {}. Review it before sharing. The original remains open.", target.display()),
                     MessageType::Info,
                 );
             }
@@ -4256,7 +4295,14 @@ impl AppState {
             Choice(ComboBoxText, Vec<String>),
         }
         let mut widgets: Vec<(String, FieldWidget)> = Vec::new();
-        for field in fields.iter().take(60) {
+        let list = Box::new(Orientation::Vertical, 6);
+        let scroll = ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
+        scroll.set_min_content_width(330);
+        scroll.set_min_content_height((fields.len().min(6) * 80) as i32);
+        scroll.add(&list);
+        area.pack_start(&scroll,true,true,0);
+        let area = list;
+        for field in &fields {
             let name = field["name"].as_str().unwrap_or("").to_string();
             if name.is_empty() {
                 continue;
@@ -4309,7 +4355,7 @@ impl AppState {
                 widgets.push((name, FieldWidget::Entry(entry)));
             }
         }
-        area.show_all();
+        dialog.show_all();
         let accepted = dialog.run() == ResponseType::Accept;
         let mut values = serde_json::Map::new();
         for (name, widget) in widgets {
@@ -4325,6 +4371,7 @@ impl AppState {
             };
             values.insert(name, value);
         }
+        dialog.hide();
         dialog.close();
         if accepted {
             self.pdf_direct_tool("form.fill", json!({"values": Value::Object(values)}));
@@ -4869,7 +4916,7 @@ fn page_point_from_screen(
     None
 }
 
-fn signature_pad_dialog(parent: &gtk::Window) -> Option<PathBuf> {
+fn signature_pad_dialog(parent: &gtk::Window) -> Option<tempfile::TempPath> {
     let dialog = Dialog::new();
     dialog.set_title("Draw signature");
     dialog.set_transient_for(Some(parent));
@@ -4958,7 +5005,7 @@ fn signature_pad_dialog(parent: &gtk::Window) -> Option<PathBuf> {
     area.pack_start(&drawing, false, false, 0);
     area.show_all();
 
-    let mut result: Option<PathBuf> = None;
+    let mut result: Option<tempfile::TempPath> = None;
     loop {
         let response = dialog.run();
         match response {
@@ -4970,14 +5017,8 @@ fn signature_pad_dialog(parent: &gtk::Window) -> Option<PathBuf> {
                 continue;
             }
             ResponseType::Accept => {
-                let path = std::env::temp_dir().join(format!(
-                    "finn-rust-signature-{}-{}.png",
-                    std::process::id(),
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|value| value.as_nanos())
-                        .unwrap_or(0)
-                ));
+                let Ok(file) = tempfile::Builder::new().suffix(".png").tempfile() else { break; };
+                let path = file.into_temp_path();
                 let mut image = image::RgbaImage::from_pixel(420, 150, image::Rgba([255, 255, 255, 0]));
                 let paint_strokes: Vec<PaintStroke> = strokes
                     .borrow()
@@ -5000,6 +5041,7 @@ fn signature_pad_dialog(parent: &gtk::Window) -> Option<PathBuf> {
             _ => break,
         }
     }
+    dialog.hide();
     dialog.close();
     result
 }
@@ -5328,7 +5370,7 @@ impl AppState {
         rh: f64,
         end: (f64, f64),
     ) {
-        if !self.settings_action_enabled() {
+        if tool != PdfTool::Redact && !self.settings_action_enabled() {
             return;
         }
         let color = rgba_color(self.data.annotation_color.get());
@@ -5458,14 +5500,14 @@ impl AppState {
                         "name": "Signature"
                     }),
                 );
-                let _ = fs::remove_file(&path);
                 let _ = result;
             }
         }
     }
 
     fn open_search(&self) {
-        self.data.search_open.set(!self.data.search_open.get());
+        if self.data.search_open.get() { self.close_search(); return; }
+        self.data.search_open.set(true);
         let open = self.data.search_open.get();
         self.search_bar.set_visible(open);
         if open {
@@ -5478,6 +5520,7 @@ impl AppState {
         self.data.search_open.set(false);
         self.search_bar.set_visible(false);
         *self.data.search_highlight.borrow_mut() = None;
+        self.data.search_generation.set(self.data.search_generation.get().wrapping_add(1));
         self.data.search_hits.borrow_mut().clear();
         self.data.search_index.set(-1);
         self.canvas.queue_draw();
@@ -5485,7 +5528,8 @@ impl AppState {
 
     fn run_search(&self) {
         let query = self.search_entry.text().trim().to_string();
-        *self.data.search_query.borrow_mut() = query.clone();
+        self.data.unread_pages.set(0);
+        self.data.search_generation.set(self.data.search_generation.get().wrapping_add(1));
         self.data.search_hits.borrow_mut().clear();
         self.data.search_index.set(-1);
         *self.data.search_highlight.borrow_mut() = None;
@@ -5498,65 +5542,56 @@ impl AppState {
         if kind.is_paged() {
             let count = self.data.pages.borrow().len();
             let lower = query.to_lowercase();
+            let generation = self.data.search_generation.get();
+            let st = self.clone();
+            let mut page = 0;
+            let mut skipped = 0;
             let mut hits = Vec::new();
-            for page in 0..count.min(400) {
-                let Some(text) = self.ensure_page_text(page) else {
-                    continue;
-                };
-                let mut found_boxes = false;
-                for item in &text.boxes {
-                    if item.text.to_lowercase().contains(&lower) {
-                        found_boxes = true;
-                        hits.push(SearchHit {
-                            page,
-                            rect: Some((item.x, item.y, item.w, item.h)),
-                        });
-                        if hits.len() >= 2000 {
-                            break;
-                        }
+            glib::idle_add_local(move || {
+                if generation != st.data.search_generation.get() || !st.data.search_open.get() {
+                    return glib::ControlFlow::Break;
+                }
+                let start = std::time::Instant::now();
+                while page < count && start.elapsed().as_millis() < 12 {
+                    match st.engine.borrow_mut().text(page) {
+                        Ok(text) => collect_matches(&mut hits, page, &text, &lower),
+                        Err(_) => skipped += 1,
                     }
+                    page += 1;
                 }
-                if !found_boxes && text.text.to_lowercase().contains(&lower) {
-                    hits.push(SearchHit {
-                        page,
-                        rect: None,
-                    });
+                if page < count {
+                    st.search_status.set_text(&format!("Searching {page} of {count}"));
+                    return glib::ControlFlow::Continue;
                 }
-                if hits.len() >= 2000 {
-                    break;
-                }
-            }
-            *self.data.search_hits.borrow_mut() = hits;
+                *st.data.search_hits.borrow_mut() = std::mem::take(&mut hits);
+                st.finish_search(skipped);
+                glib::ControlFlow::Break
+            });
+            return;
         } else {
             let buffer = self.text_view.buffer().expect("text view buffer");
-            let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).unwrap_or_default();
-            let lower = text.to_lowercase();
-            let needle = query.to_lowercase();
             let mut hits = Vec::new();
-            let mut offset = 0usize;
-            let mut char_offset = 0usize;
-            while let Some(pos) = lower[offset..].find(&needle) {
-                let start = offset + pos;
-                char_offset += lower[offset..start].chars().count();
-                hits.push(SearchHit {
-                    page: char_offset,
-                    rect: None,
-                });
-                char_offset += needle.chars().count();
-                offset = start + needle.len().max(1);
-                if hits.len() >= 2000 {
-                    break;
-                }
+            let mut cursor = buffer.start_iter();
+            while let Some((start,end)) = cursor.forward_search(&query, gtk::TextSearchFlags::CASE_INSENSITIVE, None) {
+                if end.offset() <= cursor.offset() { break; }
+                hits.push(SearchHit { page: start.offset() as usize, text_end: end.offset(), rect: None });
+                cursor = end;
             }
             *self.data.search_hits.borrow_mut() = hits;
         }
+        self.finish_search(0);
+    }
+
+    fn finish_search(&self, skipped: usize) {
         let count = self.data.search_hits.borrow().len();
+        self.data.unread_pages.set(skipped);
+        let warning = if skipped > 0 { format!(" · {skipped} unread") } else { String::new() };
         if count > 0 {
             self.data.search_index.set(0);
-            self.search_status.set_text(&format!("1 of {count}"));
+            self.search_status.set_text(&format!("1 of {count}{warning}"));
             self.apply_search_step();
         } else {
-            self.search_status.set_text("No matches");
+            self.search_status.set_text(&format!("No matches{warning}"));
         }
     }
 
@@ -5568,8 +5603,9 @@ impl AppState {
         let current = self.data.search_index.get();
         let next = (current + delta).rem_euclid(count);
         self.data.search_index.set(next);
-        self.search_status
-            .set_text(&format!("{} of {count}", next + 1));
+        let skipped = self.data.unread_pages.get();
+        let warning = if skipped > 0 { format!(" · {skipped} unread") } else { String::new() };
+        self.search_status.set_text(&format!("{} of {count}{warning}", next + 1));
         self.apply_search_step();
     }
 
@@ -5588,20 +5624,19 @@ impl AppState {
             self.canvas.queue_draw();
         } else {
             let buffer = self.text_view.buffer().expect("text view buffer");
-            let needle_len = self.data.search_query.borrow().chars().count() as i32;
             let start = hit.page as i32;
             let mut start_iter = buffer.iter_at_offset(start);
-            let mut end_iter = buffer.iter_at_offset(start + needle_len);
+            let end_iter = buffer.iter_at_offset(hit.text_end);
             buffer.select_range(&start_iter, &end_iter);
             self.text_view
                 .scroll_to_iter(&mut start_iter, 0.15, false, 0.0, 0.0);
-            let _ = &mut end_iter;
         }
     }
 }
 
 impl AppState {
     fn print_current(&self) {
+        if self.pending_redaction() { return; }
         let kind = self.data.kind.get();
         let pixbuf: Option<gtk::gdk_pixbuf::Pixbuf> = if kind.is_image() {
             let rendered = self
@@ -5623,17 +5658,12 @@ impl AppState {
                 );
                 image_edit::rgba_to_pixbuf(&view)
             })
-        } else if kind.is_paged() {
-            self.data
-                .page_images
-                .borrow()
-                .iter()
-                .find(|(page, _)| *page == self.data.current_page.get())
-                .map(|(_, pixbuf)| pixbuf.clone())
+
         } else {
             None
         };
-        let Some(pixbuf) = pixbuf else {
+        let count = if kind.is_paged() { self.data.pages.borrow().len() } else { usize::from(pixbuf.is_some()) };
+        let Some(total) = i32::try_from(count).ok().filter(|n| *n > 0) else {
             show_message(&self.window, "Print", "There is no page or image to print.", MessageType::Info);
             return;
         };
@@ -5648,14 +5678,28 @@ impl AppState {
             .unwrap_or("Viewer")
             .to_string();
         operation.set_job_name(&format!("{name} - Viewer"));
-        operation.set_n_pages(1);
-        operation.connect_draw_page(move |operation, context, _page| {
-            let Some(cr) = context.cairo_context() else {
+        operation.set_n_pages(total);
+        operation.set_current_page(if kind.is_paged() { self.data.current_page.get() as i32 } else { 0 });
+        let st = self.clone();
+        let failure = Rc::new(Cell::new(None));
+        let failed = failure.clone();
+        operation.connect_draw_page(move |operation, context, page| {
+            let index = page as usize;
+            let image = if kind.is_image() {
+                pixbuf.clone()
+            } else if st.data.local_slides.get() {
+                st.data.page_images.borrow().iter().find(|(n,_)| *n == index).map(|(_,p)| p.clone())
+            } else {
+                st.engine.borrow_mut().render(index, 2.0).ok()
+                    .and_then(|render| media::load_image_file(&render.path).ok())
+            };
+            let (Some(cr),Some(pixbuf)) = (context.cairo_context(),image) else {
+                failed.set(Some(page+1));
+                operation.cancel();
                 return;
             };
             let page_w = context.width();
             let page_h = context.height();
-            let _ = operation;
             cr.set_source_rgb(1.0, 1.0, 1.0);
             let _ = cr.paint();
             let iw = f64::from(pixbuf.width()).max(1.0);
@@ -5676,6 +5720,8 @@ impl AppState {
             Some(&self.window),
         ) {
             show_message(&self.window, "Print failed", &error.to_string(), MessageType::Error);
+        } else if let Some(page) = failure.get() {
+            show_message(&self.window, "Print cancelled", &format!("Could not render page {page}."), MessageType::Error);
         }
     }
 
@@ -5745,7 +5791,7 @@ fn install_css(window: &gtk::Window) {
 .viewer-tab.active {{ background-color: #223B61; color: #DCEBFF; }}
 .viewer-app-icon {{ font-size: 14px; color: #007BFF; padding: 0 4px; }}
 .viewer-title {{ font-size: 16px; font-weight: 600; color: #F2F4F8; }}
-.viewer-dims {{ font-size: 12px; color: #868E9B; }}
+.viewer-dims {{ font-size: 12px; color: #B8C0CE; }}
 .viewer-icon-btn {{
     background: transparent;
     border: none;
@@ -5839,7 +5885,7 @@ fn install_css(window: &gtk::Window) {
 .viewer-thumb:hover {{ background-color: rgba(255, 255, 255, 0.07); }}
 .viewer-thumb.active {{ background-color: #223B61; border-color: {accent}; }}
 .viewer-thumb-label {{ font-size: 11px; color: #9EA6B5; }}
-.viewer-thumb-label.active {{ color: #DCEBFF; font-weight: 600; }}
+.viewer-thumb.active .viewer-thumb-label, .viewer-thumb-label.active {{ color: #DCEBFF; font-weight: 600; }}
 .viewer-tools button {{ margin: 1px 0; }}
 .viewer-gallery-strip {{
     background-color: #111319;
@@ -6036,7 +6082,7 @@ checkbutton check:checked {{ background-color: #007BFF; border-color: #007BFF; c
     padding: 0;
 }}
 .viewer-present-corner:hover {{ background-color: rgba(16, 19, 27, 0.82); }}
-.viewer-tools-btn label {{ color: #0F141A; font-weight: 700; }}
+.viewer-tools-btn label {{ color: #F2F4F8; font-weight: 700; }}
 scrollbar button {{
     -gtk-icon-source: none;
     min-width: 0;
@@ -6089,7 +6135,7 @@ scrollbar slider {{
 .viewer-tab.active {{ background-color: #DCEBFF; color: #0056B3; }}
 .viewer-app-icon {{ font-size: 14px; color: #007BFF; padding: 0 4px; }}
 .viewer-title {{ font-size: 16px; font-weight: 600; color: #0F141A; }}
-.viewer-dims {{ font-size: 12px; color: #868E9B; }}
+.viewer-dims {{ font-size: 12px; color: #394454; }}
 .viewer-icon-btn {{
     background: transparent;
     border: none;
@@ -6185,7 +6231,7 @@ scrollbar slider {{
 .viewer-thumb:hover {{ background-color: rgba(0, 0, 0, 0.05); }}
 .viewer-thumb.active {{ background-color: #EEF3FF; border-color: {accent}; }}
 .viewer-thumb-label {{ font-size: 11px; color: #525866; }}
-.viewer-thumb-label.active {{ color: #0056B3; font-weight: 600; }}
+.viewer-thumb.active .viewer-thumb-label, .viewer-thumb-label.active {{ color: #0056B3; font-weight: 600; }}
 .viewer-tools button {{ margin: 1px 0; }}
 .viewer-gallery-strip {{
     background-color: #FBFBFD;
@@ -6518,7 +6564,7 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     let reading_btn = reading_icon_button();
     let find_btn = icon_button("edit-find", "Search in this document (Ctrl+F)");
     let save_btn = icon_button("document-save", "Export or save a new copy; the source file is never changed");
-    let print_btn = icon_button("document-print", "Print the current page or image");
+    let print_btn = icon_button("document-print", "Print document or image");
     let slideshow_btn = icon_button("media-playback-start", "Start a slideshow of the folder images");
     let present_btn = icon_button("media-playback-start", "Present slides full screen (F5)");
     present_btn.style_context().add_class("viewer-present-btn");
@@ -6924,6 +6970,7 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
         find_btn,
         sidebar_root,
         sidebar_list,
+        sidebar_scroll,
         tools_scroll,
         tools_root,
         tools_box,
@@ -7217,7 +7264,18 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
 
     // Search bar
     let st = state.clone();
-    state.search_entry.connect_activate(move |_| st.run_search());
+    state.search_entry.connect_activate(move |_| {
+        if st.data.search_hits.borrow().is_empty() { st.run_search(); }
+        else { st.step_search(1); }
+    });
+    let st = state.clone();
+    state.search_entry.connect_changed(move |_| {
+        st.data.search_generation.set(st.data.search_generation.get().wrapping_add(1));
+        st.data.search_hits.borrow_mut().clear();
+        *st.data.search_highlight.borrow_mut() = None;
+        st.search_status.set_text("");
+        st.canvas.queue_draw();
+    });
     let st = state.clone();
     state.search_close.connect_clicked(move |_| st.close_search());
     let st = state.clone();
@@ -7416,10 +7474,17 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
 
     // Keyboard shortcuts
     let st = state.clone();
-    win.connect_key_press_event(move |_, event| {
+    win.connect_key_press_event(move |window, event| {
         let ctrl = event.state().contains(gdk::ModifierType::CONTROL_MASK);
         let shift = event.state().contains(gdk::ModifierType::SHIFT_MASK);
         let key = event.keyval();
+        // Text input takes precedence over single-key document shortcuts.
+        if window.focused_widget().is_some_and(|widget| widget.is::<Entry>())
+            && key != gdk::keys::constants::Escape
+            && !(ctrl && matches!(key, gdk::keys::constants::f | gdk::keys::constants::F))
+        {
+            return glib::Propagation::Proceed;
+        }
         if !ctrl && st.reader_book_active() {
             match key {
                 gdk::keys::constants::Left | gdk::keys::constants::Page_Up => {
@@ -8033,7 +8098,7 @@ impl AppState {
     }
 
     fn dirty_confirm_discard(&self, action: &str) -> bool {
-        if !(self.data.kind.get().is_pdf() && self.data.dirty.get()) {
+        if !(self.data.kind.get().is_pdf() && (self.data.dirty.get() || !self.data.redact_marks.borrow().is_empty())) {
             return true;
         }
         let dialog = MessageDialog::new(
@@ -8047,6 +8112,7 @@ impl AppState {
         dialog.add_button("Cancel", ResponseType::Cancel);
         dialog.add_button("Discard changes", ResponseType::Accept);
         let accepted = dialog.run() == ResponseType::Accept;
+        dialog.hide();
         dialog.close();
         accepted
     }
@@ -8142,14 +8208,13 @@ impl AppState {
             show_message(&self.window, "Export", "Open an image first.", MessageType::Info);
             return;
         };
-        let (orig_w, orig_h) = (rendered.width().max(1), rendered.height().max(1));
         let Some(values) = ask_fields(
             &self.window,
             "Export image",
             &[
-                ("Resize width in px (0 = keep)", &orig_w.to_string()),
-                ("Resize height in px (0 = keep)", &orig_h.to_string()),
-                ("Quality for JPEG/WebP (1-100)", "90"),
+                ("Resize width in px (0 = keep)", "0"),
+                ("Resize height in px (0 = keep)", "0"),
+                ("Quality for JPEG (1-100)", "90"),
             ],
         ) else {
             return;
@@ -8187,6 +8252,10 @@ impl AppState {
                 (false, true) => (((ow as f64) * (height as f64) / (oh as f64)).round().max(1.0) as u32, height),
                 _ => (ow, oh),
             };
+            if u64::from(nw) * u64::from(nh) > 64_000_000 {
+                show_message(&self.window, "Export failed", "Choose a size under 64 megapixels.", MessageType::Error);
+                return;
+            }
             if nw != ow || nh != oh {
                 image = image::imageops::resize(&image, nw.max(1), nh.max(1), image::imageops::FilterType::Lanczos3);
             }
@@ -8196,11 +8265,10 @@ impl AppState {
             .and_then(|value| value.to_str())
             .map(|ext| ext.eq_ignore_ascii_case("pdf"))
             .unwrap_or(false);
-        let result = if is_pdf {
-            save_image_as_pdf(&image, &target)
-        } else {
-            image_edit::save_image_with_options(&image, &target, quality)
-        };
+        let result = crate::atomic::publish(self.data.path.borrow().as_deref(), &target, |path| {
+            if is_pdf { save_image_as_pdf(&image, path) }
+            else { image_edit::save_image_with_options(&image, path, quality) }
+        });
         match result {
             Ok(()) => {
                 self.data.crop_mode.set(false);
@@ -8215,5 +8283,42 @@ impl AppState {
             }
             Err(error) => show_message(&self.window, "Export failed", &error, MessageType::Error),
         }
+    }
+}
+
+fn collect_matches(hits: &mut Vec<SearchHit>, page: usize, text: &TextResult, needle: &str) {
+    let before = hits.len();
+    for item in &text.boxes {
+        for _ in item.text.to_lowercase().match_indices(needle) {
+            hits.push(SearchHit { text_end: 0, page, rect: Some((item.x, item.y, item.w, item.h)) });
+        }
+    }
+    if hits.len() == before {
+        for _ in text.text.to_lowercase().match_indices(needle) {
+            hits.push(SearchHit { text_end: 0, page, rect: None });
+        }
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    #[test]
+    fn late_matches_and_multiple_hits_in_a_box() {
+        let mut hits = Vec::new();
+        let text = TextResult {
+            text: "Garden garden garden garden garden garden".into(),
+            boxes: vec![TextBox {
+                text: "Garden garden garden garden garden garden".into(),
+                x: 0.0, y: 0.0, w: 200.0, h: 10.0,
+            }],
+        };
+        for page in 0..405 {
+            collect_matches(&mut hits, page, &text, "garden");
+        }
+        assert_eq!(hits.len(), 2430);
+        assert_eq!(hits.last().unwrap().page, 404);
+        assert!(hits.last().unwrap().rect.is_some());
     }
 }

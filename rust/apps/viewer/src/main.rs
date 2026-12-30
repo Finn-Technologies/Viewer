@@ -3,6 +3,8 @@
 //! craft-xlsx, craft-ods).
 
 mod animation;
+mod atomic;
+mod local_pdf;
 mod app;
 mod content;
 mod document;
@@ -12,6 +14,7 @@ mod odp;
 mod menu_export;
 mod pdf_export;
 mod reader;
+mod redaction;
 mod video;
 mod view_math;
 
